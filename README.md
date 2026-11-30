@@ -55,6 +55,68 @@ For the full experiment, download `goodreads_books_comics_graphic.json.gz` and `
 - Keep ratings from 1 to 5 stars. Count 4–5 stars as likes and use all prior ratings to skip books the reader already rated. Drop 0-star entries during cleaning.
 - Build `genre_shelves` from Goodreads' `popular_shelves`. Confirm which shelf labels to keep and which Goodreads date to use for `timestamp` after inspecting the raw files.
 
+
+## Data Download and Preprocessing
+
+Download the Goodreads Comics & Graphic datasets:
+
+- [Book Metadata (66 MB)](https://mcauleylab.ucsd.edu/public_datasets/gdrive/goodreads/byGenre/goodreads_books_comics_graphic.json.gz)
+- [User Interactions (369 MB)](https://mcauleylab.ucsd.edu/public_datasets/gdrive/goodreads/byGenre/goodreads_interactions_comics_graphic.json.gz)
+
+Create the required directories:
+
+```bash
+mkdir -p data/raw data/processed
+```
+
+Place both downloaded .json.gz files in `data/raw/`.
+There is no need to extract them.
+
+Run preprocessing from the project root:
+
+```bash
+python recommender/data.py
+```
+
+The script generates the following files in `data/processed/`:
+
+- books.parquet
+- ratings.parquet
+- train.parquet
+- validation.parquet
+- test.parquet
+- train_cf.parquet
+
+### Preprocessing Settings
+
+- Timestamp: date_updated (used as a proxy for rating time)
+- Valid ratings: 1–5 stars
+- Liked books: 4–5 stars
+- Validation cutoff: March 1, 2016 (UTC)
+- Test cutoff: January 1, 2017 (UTC)
+- CF filtering: minimum 5 ratings per user and book, using training data only
+
+### Dataset Summary
+
+| Dataset | Ratings | Percentage |
+| --- | ---: | ---: |
+| Training | 3,166,504 | 70.15% |
+| Validation | 652,439 | 14.45% |
+| Test | 695,151 | 15.40% |
+
+Total books: 89,411
+
+Total users: 244,309
+
+Total valid ratings: 4,514,094
+
+Filtered CF training ratings: 2,902,283
+
+All chronological split and minimum rating verification checks passed.
+
+Raw and processed datasets are excluded from GitHub.
+Each team member must generate them locally.
+
 ### Sample records
 
 The two fictional records below connect through `book_id`.
