@@ -10,8 +10,11 @@ exist, and falls back to the small sample files in data/sample/ otherwise.
 
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import streamlit as st
+
+from recommender.content import ContentBasedRecommender
 
 SAMPLE_DIR = Path("data/sample")
 PROCESSED_DIR = Path("data/processed")
@@ -66,6 +69,75 @@ def load_ratings():
     return ratings
 
 
+def normalize_title(titles):
+    """Lowercase and strip punctuation so different editions match."""
+    return (
+        titles.fillna("")
+        .str.casefold()
+        .str.replace(r"[^a-z0-9]", "", regex=True)
+    )
+
+
+@st.cache_data
+def load_catalog():
+    """Books plus how many ratings each one has, for search and display."""
+    books = load_books().copy()
+    ratings = load_ratings()
+    counts = ratings["book_id"].value_counts()
+    books["num_ratings"] = books["book_id"].map(counts).fillna(0).astype(int)
+    books["title_key"] = normalize_title(books["title"])
+    return books
+
+
+@st.cache_resource(show_spinner="Building the content model (first run only)...")
+def load_content_model():
+    """Fit TF-IDF once and keep the model in memory for every user."""
+    return ContentBasedRecommender().fit(load_books())
+
+
+# ---------------------------------------------------------------------------
+# Small display helpers
+# ---------------------------------------------------------------------------
+
+def shelf_list(shelves, limit=3):
+    """genre_shelves can be a list or a numpy array; return a short list."""
+    if isinstance(shelves, (list, tuple, np.ndarray)):
+        return [str(s) for s in list(shelves)[:limit]]
+    return []
+
+
+def search_books(catalog, query, limit=25):
+    """Matching titles, most-rated first, one edition per title."""
+    matches = catalog
+    if query:
+        matches = catalog[
+            catalog["title"].str.contains(query, case=False, regex=False, na=False)
+        ]
+    matches = matches.sort_values("num_ratings", ascending=False)
+    matches = matches.drop_duplicates(subset="title_key")
+    return matches["book_id"].head(limit).tolist()
+
+
+def content_recommendations(picked_ids, catalog, k):
+    """Top-k content-based picks for a reader who liked picked_ids.
+
+    The content model looks a reader up by user ID in a ratings table, but
+    app users don't have one. So we make a one-person table that gives each
+    picked book 5 stars under the made-up ID "app_user".
+    """
+    model = load_content_model()
+    app_ratings = pd.DataFrame({
+        "user_id": "app_user",
+        "book_id": picked_ids,
+        "rating": 5,
+    })
+    # Ask for extra results so we can drop other editions of the picked books.
+    recs = model.recommend("app_user", app_ratings, top_n=k + 20)
+    picked_keys = set(catalog.loc[catalog["book_id"].isin(picked_ids), "title_key"])
+    recs = recs[~normalize_title(recs["title"]).isin(picked_keys)]
+    return recs.head(k).reset_index(drop=True)
+
+
 # ---------------------------------------------------------------------------
 # Pages (each one is filled in during a later step)
 # ---------------------------------------------------------------------------
@@ -73,7 +145,68 @@ def load_ratings():
 def show_recommendations(books, k, alpha):
     st.header("Get Recommendations")
     st.write("Pick a few graphic novels you liked, and we'll suggest what to read next.")
-    st.info("Coming next: book picker and top-K recommendations.")
+
+    catalog = load_catalog()
+    titles = dict(zip(catalog["book_id"], catalog["title"]))
+
+    # session_state remembers the picks between clicks.
+    if "picked" not in st.session_state:
+        st.session_state.picked = []
+
+    left, right = st.columns([1, 2], gap="large")
+
+    with left:
+        st.subheader("Books you liked")
+        query = st.text_input(
+            "Search by title",
+            placeholder="e.g. Watchmen",
+            help="Leave empty to see the most-rated books.",
+        )
+        matches = search_books(catalog, query)
+        if query and not matches:
+            st.caption("No titles match that search.")
+
+        # Options = what you've already picked + the current search results.
+        options = list(dict.fromkeys(st.session_state.picked + matches))
+        picked = st.multiselect(
+            "Pick 1 to 10 books",
+            options=options,
+            default=st.session_state.picked,
+            format_func=lambda book_id: titles.get(book_id, book_id),
+            max_selections=10,
+        )
+        st.session_state.picked = picked
+
+    with right:
+        st.subheader(f"Top {k} recommendations")
+        if not picked:
+            st.info("Pick at least one book on the left to get recommendations.")
+            return
+
+        recs = content_recommendations(picked, catalog, k)
+        if recs.empty:
+            st.warning("Couldn't find recommendations for those books. Try picking others.")
+            return
+
+        details = catalog.set_index("book_id")
+        for rank, row in recs.iterrows():
+            book = details.loc[row["book_id"]]
+            with st.container(border=True):
+                st.markdown(f"**{rank + 1}. {row['title']}**")
+                shelves = shelf_list(book["genre_shelves"])
+                if shelves:
+                    st.caption(" · ".join(shelves))
+                st.caption(f"Content match: {row['content_score']:.2f}")
+                description = str(book.get("description") or "").strip()
+                if description:
+                    with st.expander("Description"):
+                        st.write(description)
+
+        st.caption(
+            "For now these come from the content-based model only (matching "
+            "descriptions and genres). Collaborative filtering and the blend "
+            "slider are added once they're merged."
+        )
 
 
 def show_explore(books):
