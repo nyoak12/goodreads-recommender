@@ -8,6 +8,15 @@ import pandas as pd
 RAW_DIR = Path("data/raw")
 PROCESSED_DIR = Path("data/processed")
 
+def find_raw_file(stem):
+    for suffix in (".json.gz", ".json"):
+        path = RAW_DIR / f"{stem}{suffix}"
+        if path.is_file():
+            return path
+
+    raise FileNotFoundError(
+        f"Expected {stem}.json.gz or {stem}.json in {RAW_DIR}"
+    )
 
 def read_json_lines(path):
     opener = gzip.open if str(path).endswith(".gz") else open
@@ -139,15 +148,11 @@ if __name__ == "__main__":
 
     print("Loading books...")
 
-    books = load_books(
-        RAW_DIR / "goodreads_books_comics_graphic.json.gz"
-    )
+    books = load_books(find_raw_file("goodreads_books_comics_graphic"))
 
     print("Loading ratings...")
 
-    ratings = load_ratings(
-        RAW_DIR / "goodreads_interactions_comics_graphic.json.gz"
-    )
+    ratings = load_ratings(find_raw_file("goodreads_interactions_comics_graphic"))
 
     print("\nDataset Summary")
     print("Books:", len(books))
