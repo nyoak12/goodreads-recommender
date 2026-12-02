@@ -84,7 +84,11 @@ def load_catalog():
     books = load_books().copy()
     ratings = load_ratings()
     counts = ratings["book_id"].value_counts()
+    likes = ratings.loc[ratings["rating"] >= 4, "book_id"].value_counts()
+    average = ratings.groupby("book_id")["rating"].mean()
     books["num_ratings"] = books["book_id"].map(counts).fillna(0).astype(int)
+    books["num_likes"] = books["book_id"].map(likes).fillna(0).astype(int)
+    books["avg_rating"] = books["book_id"].map(average)
     books["title_key"] = normalize_title(books["title"])
     return books
 
@@ -136,6 +140,29 @@ def content_recommendations(picked_ids, catalog, k):
     picked_keys = set(catalog.loc[catalog["book_id"].isin(picked_ids), "title_key"])
     recs = recs[~normalize_title(recs["title"]).isin(picked_keys)]
     return recs.head(k).reset_index(drop=True)
+
+
+def similar_by_content(book_id, catalog, k=10):
+    """The k books whose description and genres are closest to one book."""
+    model = load_content_model()
+    if book_id not in model.book_to_index:
+        return pd.DataFrame(columns=["book_id", "title", "similarity"])
+
+    row = model.tfidf_matrix[model.book_to_index[book_id]]
+    scores = (model.tfidf_matrix @ row.T).toarray().ravel()
+    similar = pd.DataFrame({
+        "book_id": model.books["book_id"],
+        "title": model.books["title"],
+        "similarity": scores,
+    })
+
+    # Drop the book itself and its other editions, keep one edition per title.
+    own_key = catalog.loc[catalog["book_id"] == book_id, "title_key"].iloc[0]
+    similar["title_key"] = normalize_title(similar["title"])
+    similar = similar[similar["title_key"] != own_key]
+    similar = similar.sort_values("similarity", ascending=False)
+    similar = similar.drop_duplicates(subset="title_key")
+    return similar[["book_id", "title", "similarity"]].head(k).reset_index(drop=True)
 
 
 @st.cache_resource
@@ -265,7 +292,68 @@ def show_recommendations(books, k, alpha):
 def show_explore(books):
     st.header("Explore a Book")
     st.write("Pick any book to see its details and the books most similar to it.")
-    st.info("Coming soon: similar books by readers and by content, side by side.")
+
+    catalog = load_catalog()
+    titles = dict(zip(catalog["book_id"], catalog["title"]))
+
+    query = st.text_input(
+        "Search by title",
+        placeholder="e.g. Saga",
+        key="explore_query",
+        help="Leave empty to see the most-rated books.",
+    )
+    matches = search_books(catalog, query)
+    if not matches:
+        st.caption("No titles match that search.")
+        return
+
+    book_id = st.selectbox(
+        "Book",
+        options=matches,
+        format_func=lambda b: titles.get(b, b),
+        key="explore_book",
+    )
+    book = catalog.set_index("book_id").loc[book_id]
+
+    # --- The book itself ---------------------------------------------------
+    with st.container(border=True):
+        st.subheader(book["title"])
+        shelves = shelf_list(book["genre_shelves"], limit=6)
+        if shelves:
+            st.caption(" · ".join(shelves))
+
+        col1, col2, col3 = st.columns(3)
+        col1.metric("Ratings", f"{book['num_ratings']:,}")
+        col2.metric("Liked (4–5 stars)", f"{book['num_likes']:,}")
+        average = book["avg_rating"]
+        col3.metric("Average rating", "–" if pd.isna(average) else f"{average:.2f}")
+
+        description = str(book.get("description") or "").strip()
+        st.write(description if description else "_No description available._")
+
+        already_picked = book_id in st.session_state.get("picked", [])
+        if st.button("Add to my picks", disabled=already_picked):
+            st.session_state.setdefault("picked", []).append(book_id)
+            st.rerun()
+        if already_picked:
+            st.caption("This book is in your picks on the Get Recommendations page.")
+
+    # --- Similar books, two ways --------------------------------------------
+    by_readers, by_content = st.columns(2, gap="large")
+
+    with by_readers:
+        st.subheader("Similar by readers")
+        st.caption("Books liked by the same readers (collaborative filtering).")
+        st.info("Appears once collaborative filtering is merged.")
+
+    with by_content:
+        st.subheader("Similar by content")
+        st.caption("Books with the closest descriptions and genres (TF-IDF).")
+        similar = similar_by_content(book_id, catalog)
+        if similar.empty:
+            st.write("_This book has no description or genres to compare._")
+        for rank, row in similar.iterrows():
+            st.markdown(f"{rank + 1}. {row['title']} — {row['similarity']:.2f}")
 
 
 def show_overview(books, ratings):
