@@ -12,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 
 from recommender.content import ContentBasedRecommender
@@ -108,6 +109,17 @@ def shelf_list(shelves, limit=3):
     if isinstance(shelves, (list, tuple, np.ndarray)):
         return [str(s) for s in list(shelves)[:limit]]
     return []
+
+
+def chart_color():
+    """One blue for every single-series chart, a lighter step in dark mode."""
+    theme = getattr(getattr(st, "context", None), "theme", None)
+    return "#338ced" if getattr(theme, "type", None) == "dark" else "#257de0"
+
+
+def short_title(title, limit=40):
+    title = str(title)
+    return title if len(title) <= limit else title[: limit - 1] + "…"
 
 
 def search_books(catalog, query, limit=25):
@@ -356,13 +368,113 @@ def show_explore(books):
             st.markdown(f"{rank + 1}. {row['title']} — {row['similarity']:.2f}")
 
 
+def most_liked_titles(catalog, n=15):
+    """Titles with the most 4-5 star ratings, adding up all editions."""
+    liked = catalog[catalog["num_likes"] > 0].sort_values("num_ratings", ascending=False)
+    grouped = liked.groupby("title_key", sort=False).agg(
+        title=("title", "first"),          # name of the most-rated edition
+        likes=("num_likes", "sum"),
+        ratings=("num_ratings", "sum"),
+    )
+    return grouped.sort_values("likes", ascending=False).head(n).reset_index(drop=True)
+
+
 def show_overview(books, ratings):
     st.header("Data Overview")
-    col1, col2, col3 = st.columns(3)
+
+    liked_share = (ratings["rating"] >= 4).mean() if len(ratings) else 0
+    col1, col2, col3, col4 = st.columns(4)
     col1.metric("Books", f"{len(books):,}")
     col2.metric("Readers", f"{ratings['user_id'].nunique():,}")
-    col3.metric("Ratings (1-5 stars)", f"{len(ratings):,}")
-    st.info("Coming soon: most-liked books and the spread of star ratings.")
+    col3.metric("Ratings (1–5 stars)", f"{len(ratings):,}")
+    col4.metric("Counted as liked (4–5)", f"{liked_share:.0%}")
+
+    catalog = load_catalog()
+    color = chart_color()
+    top = most_liked_titles(catalog)
+
+    star_counts = (
+        ratings["rating"].value_counts().reindex(range(1, 6), fill_value=0)
+    )
+    star_share = star_counts / max(star_counts.sum(), 1)
+
+    left, right = st.columns([2, 1], gap="large")
+
+    # --- Most-liked books (horizontal bars) --------------------------------
+    with left:
+        st.subheader(f"{len(top)} most-liked books")
+        st.caption("Number of 4–5 star ratings, all editions combined.")
+        fig = go.Figure(go.Bar(
+            x=top["likes"],
+            y=[short_title(t) for t in top["title"]],
+            orientation="h",
+            marker=dict(color=color, cornerradius=4),
+            customdata=top[["title", "ratings"]],
+            hovertemplate=(
+                "<b>%{customdata[0]}</b><br>"
+                "Liked: %{x:,}<br>All ratings: %{customdata[1]:,}<extra></extra>"
+            ),
+        ))
+        fig.update_yaxes(autorange="reversed")       # biggest at the top
+        fig.update_xaxes(title_text="4–5 star ratings")
+        fig.update_layout(
+            height=60 + 28 * max(len(top), 1),
+            bargap=0.3,
+            margin=dict(l=8, r=10, t=10, b=10),
+            showlegend=False,
+        )
+        st.plotly_chart(fig)
+
+    # --- Spread of star ratings (columns) ----------------------------------
+    with right:
+        st.subheader("Star ratings")
+        st.caption("How readers rated books, 1 to 5 stars.")
+        fig = go.Figure(go.Bar(
+            x=list(range(1, 6)),
+            y=star_counts.values,
+            marker=dict(color=color, cornerradius=4),
+            customdata=star_share.values,
+            hovertemplate=(
+                "%{x} stars<br>Ratings: %{y:,}<br>Share: %{customdata:.1%}"
+                "<extra></extra>"
+            ),
+        ))
+        # Mark where "liked" starts instead of using a second color.
+        fig.add_vline(x=3.5, line_dash="dash", line_width=1, opacity=0.6)
+        fig.add_annotation(
+            x=3.5, y=1, yref="paper", text="Counted as liked →",
+            showarrow=False, xanchor="left", yanchor="top", xshift=6,
+        )
+        fig.update_xaxes(
+            tickvals=list(range(1, 6)),
+            ticktext=[f"{s} ★" for s in range(1, 6)],
+        )
+        fig.update_yaxes(title_text="Ratings")
+        fig.update_layout(
+            height=60 + 28 * 15,
+            bargap=0.65,
+            margin=dict(l=8, r=10, t=10, b=10),
+            showlegend=False,
+        )
+        st.plotly_chart(fig)
+
+    # --- Same numbers as tables ---------------------------------------------
+    with st.expander("Show the numbers as tables"):
+        table_left, table_right = st.columns([2, 1], gap="large")
+        table_left.dataframe(
+            top.rename(columns={
+                "title": "Title", "likes": "4–5 star ratings", "ratings": "All ratings",
+            }),
+            hide_index=True,
+        )
+        table_right.dataframe(
+            pd.DataFrame({
+                "Stars": range(1, 6),
+                "Ratings": star_counts.values,
+                "Share": [f"{s:.1%}" for s in star_share.values],
+            }),
+            hide_index=True,
+        )
 
 
 def show_compare():
