@@ -1,6 +1,530 @@
-import plotly
+"""
+Streamlit app for the Graphic Novel Recommender (Team Alpha).
+
+Run from the project root:
+    streamlit run app.py
+
+The app uses the processed Goodreads files in data/processed/ when they
+exist, and falls back to the small sample files in data/sample/ otherwise.
+"""
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 
-# TODO: Let the reader pick graphic novels they liked.
-# TODO: Show up to 10 recommendations and explain why they were suggested.
-# TODO: Use Plotly for evaluation charts when results are ready.
+from recommender.content import ContentBasedRecommender
+
+SAMPLE_DIR = Path("data/sample")
+PROCESSED_DIR = Path("data/processed")
+
+PAGES = [
+    "Get Recommendations",
+    "Explore a Book",
+    "Data Overview",
+    "Compare Methods",
+]
+
+st.set_page_config(page_title="What Should I Read Next?", layout="wide")
+
+
+# ---------------------------------------------------------------------------
+# Data loading
+# @st.cache_data keeps the loaded tables in memory, so the files are read
+# once instead of every time the user clicks something.
+# ---------------------------------------------------------------------------
+
+def using_full_data():
+    """True when the processed Goodreads files are available."""
+    return (PROCESSED_DIR / "books.parquet").exists()
+
+
+@st.cache_data
+def load_books():
+    if using_full_data():
+        books = pd.read_parquet(PROCESSED_DIR / "books.parquet")
+    else:
+        books = pd.read_json(
+            SAMPLE_DIR / "books.jsonl", lines=True, dtype={"book_id": str}
+        )
+    books["book_id"] = books["book_id"].astype(str)
+    return books
+
+
+@st.cache_data
+def load_ratings():
+    if using_full_data():
+        ratings = pd.read_parquet(PROCESSED_DIR / "ratings.parquet")
+    else:
+        ratings = pd.read_json(
+            SAMPLE_DIR / "ratings.jsonl",
+            lines=True,
+            dtype={"user_id": str, "book_id": str},
+        )
+        # Same rule as data.py: keep 1-5 star ratings, drop 0-star entries.
+        ratings = ratings[ratings["rating"].between(1, 5)]
+    ratings["book_id"] = ratings["book_id"].astype(str)
+    ratings["user_id"] = ratings["user_id"].astype(str)
+    return ratings
+
+
+def normalize_title(titles):
+    """Lowercase and strip punctuation so different editions match."""
+    return (
+        titles.fillna("")
+        .str.casefold()
+        .str.replace(r"[^a-z0-9]", "", regex=True)
+    )
+
+
+@st.cache_data
+def load_catalog():
+    """Books plus how many ratings each one has, for search and display."""
+    books = load_books().copy()
+    ratings = load_ratings()
+    counts = ratings["book_id"].value_counts()
+    likes = ratings.loc[ratings["rating"] >= 4, "book_id"].value_counts()
+    average = ratings.groupby("book_id")["rating"].mean()
+    books["num_ratings"] = books["book_id"].map(counts).fillna(0).astype(int)
+    books["num_likes"] = books["book_id"].map(likes).fillna(0).astype(int)
+    books["avg_rating"] = books["book_id"].map(average)
+    books["title_key"] = normalize_title(books["title"])
+    return books
+
+
+@st.cache_resource(show_spinner="Building the content model (first run only)...")
+def load_content_model():
+    """Fit TF-IDF once and keep the model in memory for every user."""
+    return ContentBasedRecommender().fit(load_books())
+
+
+# ---------------------------------------------------------------------------
+# Small display helpers
+# ---------------------------------------------------------------------------
+
+def shelf_list(shelves, limit=3):
+    """genre_shelves can be a list or a numpy array; return a short list."""
+    if isinstance(shelves, (list, tuple, np.ndarray)):
+        return [str(s) for s in list(shelves)[:limit]]
+    return []
+
+
+def chart_color():
+    """One blue for every single-series chart, a lighter step in dark mode."""
+    theme = getattr(getattr(st, "context", None), "theme", None)
+    return "#338ced" if getattr(theme, "type", None) == "dark" else "#257de0"
+
+
+def short_title(title, limit=40):
+    title = str(title)
+    return title if len(title) <= limit else title[: limit - 1] + "…"
+
+
+def search_books(catalog, query, limit=25):
+    """Matching titles, most-rated first, one edition per title."""
+    matches = catalog
+    if query:
+        matches = catalog[
+            catalog["title"].str.contains(query, case=False, regex=False, na=False)
+        ]
+    matches = matches.sort_values("num_ratings", ascending=False)
+    matches = matches.drop_duplicates(subset="title_key")
+    return matches["book_id"].head(limit).tolist()
+
+
+def content_recommendations(picked_ids, catalog, k):
+    """Top-k content-based picks for a reader who liked picked_ids.
+
+    The content model looks a reader up by user ID in a ratings table, but
+    app users don't have one. So we make a one-person table that gives each
+    picked book 5 stars under the made-up ID "app_user".
+    """
+    model = load_content_model()
+    app_ratings = pd.DataFrame({
+        "user_id": "app_user",
+        "book_id": picked_ids,
+        "rating": 5,
+    })
+    # Ask for extra results so we can drop other editions of the picked books.
+    recs = model.recommend("app_user", app_ratings, top_n=k + 20)
+    picked_keys = set(catalog.loc[catalog["book_id"].isin(picked_ids), "title_key"])
+    recs = recs[~normalize_title(recs["title"]).isin(picked_keys)]
+    return recs.head(k).reset_index(drop=True)
+
+
+def similar_by_content(book_id, catalog, k=10):
+    """The k books whose description and genres are closest to one book."""
+    model = load_content_model()
+    if book_id not in model.book_to_index:
+        return pd.DataFrame(columns=["book_id", "title", "similarity"])
+
+    row = model.tfidf_matrix[model.book_to_index[book_id]]
+    scores = (model.tfidf_matrix @ row.T).toarray().ravel()
+    similar = pd.DataFrame({
+        "book_id": model.books["book_id"],
+        "title": model.books["title"],
+        "similarity": scores,
+    })
+
+    # Drop the book itself and its other editions, keep one edition per title.
+    own_key = catalog.loc[catalog["book_id"] == book_id, "title_key"].iloc[0]
+    similar["title_key"] = normalize_title(similar["title"])
+    similar = similar[similar["title_key"] != own_key]
+    similar = similar.sort_values("similarity", ascending=False)
+    similar = similar.drop_duplicates(subset="title_key")
+    return similar[["book_id", "title", "similarity"]].head(k).reset_index(drop=True)
+
+
+@st.cache_resource
+def tfidf_vocabulary():
+    """The list of words TF-IDF uses, in column order."""
+    return load_content_model().vectorizer.get_feature_names_out()
+
+
+def explain_recommendations(rec_ids, picked_ids, num_words=3):
+    """For each recommended book, find the picked book it is most similar to,
+    and the words they share that count the most.
+
+    TF-IDF rows are already scaled to length 1, so multiplying two rows gives
+    their cosine similarity directly.
+
+    Returns {rec_id: (picked_book_id, [shared words])}.
+    """
+    model = load_content_model()
+    index = model.book_to_index
+    picked = [b for b in picked_ids if b in index]
+    recs = [b for b in rec_ids if b in index]
+    if not picked or not recs:
+        return {}
+
+    picked_rows = model.tfidf_matrix[[index[b] for b in picked]]
+    rec_rows = model.tfidf_matrix[[index[b] for b in recs]]
+
+    # One row per recommendation, one column per picked book.
+    similarity = (rec_rows @ picked_rows.T).toarray()
+    vocabulary = tfidf_vocabulary()
+
+    explanations = {}
+    for i, rec_id in enumerate(recs):
+        best = int(similarity[i].argmax())
+        # Words that carry weight in both books: multiply their word weights.
+        overlap = rec_rows[i].multiply(picked_rows[best]).toarray().ravel()
+        # TF-IDF also stores two-word phrases. Keep single words only, so the
+        # list doesn't repeat itself ("science fiction, science, fiction").
+        words = []
+        for j in overlap.argsort()[::-1]:
+            if overlap[j] <= 0 or len(words) == num_words:
+                break
+            if " " not in vocabulary[j]:
+                words.append(vocabulary[j])
+        explanations[rec_id] = (picked[best], words)
+    return explanations
+
+
+# ---------------------------------------------------------------------------
+# Pages (each one is filled in during a later step)
+# ---------------------------------------------------------------------------
+
+def show_recommendations(books, k, alpha):
+    st.header("Get Recommendations")
+    st.write("Pick a few graphic novels you liked, and we'll suggest what to read next.")
+
+    catalog = load_catalog()
+    titles = dict(zip(catalog["book_id"], catalog["title"]))
+
+    # session_state remembers the picks between clicks.
+    if "picked" not in st.session_state:
+        st.session_state.picked = []
+
+    left, right = st.columns([1, 2], gap="large")
+
+    with left:
+        st.subheader("Books you liked")
+        query = st.text_input(
+            "Search by title",
+            placeholder="e.g. Watchmen",
+            help="Leave empty to see the most-rated books.",
+        )
+        matches = search_books(catalog, query)
+        if query and not matches:
+            st.caption("No titles match that search.")
+
+        # Options = what you've already picked + the current search results.
+        options = list(dict.fromkeys(st.session_state.picked + matches))
+        picked = st.multiselect(
+            "Pick 1 to 10 books",
+            options=options,
+            default=st.session_state.picked,
+            format_func=lambda book_id: titles.get(book_id, book_id),
+            max_selections=10,
+        )
+        st.session_state.picked = picked
+
+    with right:
+        st.subheader(f"Top {k} recommendations")
+        if not picked:
+            st.info("Pick at least one book on the left to get recommendations.")
+            return
+
+        recs = content_recommendations(picked, catalog, k)
+        if recs.empty:
+            st.warning("Couldn't find recommendations for those books. Try picking others.")
+            return
+
+        details = catalog.set_index("book_id")
+        explanations = explain_recommendations(recs["book_id"].tolist(), picked)
+        for rank, row in recs.iterrows():
+            book = details.loc[row["book_id"]]
+            with st.container(border=True):
+                st.markdown(f"**{rank + 1}. {row['title']}**")
+                if row["book_id"] in explanations:
+                    source_id, words = explanations[row["book_id"]]
+                    reason = f"Because you liked *{titles.get(source_id, source_id)}*"
+                    if words:
+                        reason += f" — shared words: {', '.join(words)}"
+                    st.markdown(reason)
+                shelves = shelf_list(book["genre_shelves"])
+                if shelves:
+                    st.caption(" · ".join(shelves))
+                st.caption(f"Content match: {row['content_score']:.2f}")
+                description = str(book.get("description") or "").strip()
+                if description:
+                    with st.expander("Description"):
+                        st.write(description)
+
+        st.caption(
+            "For now these come from the content-based model only (matching "
+            "descriptions and genres). Collaborative filtering and the blend "
+            "slider are added once they're merged."
+        )
+
+
+def show_explore(books):
+    st.header("Explore a Book")
+    st.write("Pick any book to see its details and the books most similar to it.")
+
+    catalog = load_catalog()
+    titles = dict(zip(catalog["book_id"], catalog["title"]))
+
+    query = st.text_input(
+        "Search by title",
+        placeholder="e.g. Saga",
+        key="explore_query",
+        help="Leave empty to see the most-rated books.",
+    )
+    matches = search_books(catalog, query)
+    if not matches:
+        st.caption("No titles match that search.")
+        return
+
+    book_id = st.selectbox(
+        "Book",
+        options=matches,
+        format_func=lambda b: titles.get(b, b),
+        key="explore_book",
+    )
+    book = catalog.set_index("book_id").loc[book_id]
+
+    # --- The book itself ---------------------------------------------------
+    with st.container(border=True):
+        st.subheader(book["title"])
+        shelves = shelf_list(book["genre_shelves"], limit=6)
+        if shelves:
+            st.caption(" · ".join(shelves))
+
+        col1, col2, col3 = st.columns(3)
+        col1.metric("Ratings", f"{book['num_ratings']:,}")
+        col2.metric("Liked (4–5 stars)", f"{book['num_likes']:,}")
+        average = book["avg_rating"]
+        col3.metric("Average rating", "–" if pd.isna(average) else f"{average:.2f}")
+
+        description = str(book.get("description") or "").strip()
+        st.write(description if description else "_No description available._")
+
+        already_picked = book_id in st.session_state.get("picked", [])
+        if st.button("Add to my picks", disabled=already_picked):
+            st.session_state.setdefault("picked", []).append(book_id)
+            st.rerun()
+        if already_picked:
+            st.caption("This book is in your picks on the Get Recommendations page.")
+
+    # --- Similar books, two ways --------------------------------------------
+    by_readers, by_content = st.columns(2, gap="large")
+
+    with by_readers:
+        st.subheader("Similar by readers")
+        st.caption("Books liked by the same readers (collaborative filtering).")
+        st.info("Appears once collaborative filtering is merged.")
+
+    with by_content:
+        st.subheader("Similar by content")
+        st.caption("Books with the closest descriptions and genres (TF-IDF).")
+        similar = similar_by_content(book_id, catalog)
+        if similar.empty:
+            st.write("_This book has no description or genres to compare._")
+        for rank, row in similar.iterrows():
+            st.markdown(f"{rank + 1}. {row['title']} — {row['similarity']:.2f}")
+
+
+def most_liked_titles(catalog, n=15):
+    """Titles with the most 4-5 star ratings, adding up all editions."""
+    liked = catalog[catalog["num_likes"] > 0].sort_values("num_ratings", ascending=False)
+    grouped = liked.groupby("title_key", sort=False).agg(
+        title=("title", "first"),          # name of the most-rated edition
+        likes=("num_likes", "sum"),
+        ratings=("num_ratings", "sum"),
+    )
+    return grouped.sort_values("likes", ascending=False).head(n).reset_index(drop=True)
+
+
+def show_overview(books, ratings):
+    st.header("Data Overview")
+
+    liked_share = (ratings["rating"] >= 4).mean() if len(ratings) else 0
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Books", f"{len(books):,}")
+    col2.metric("Readers", f"{ratings['user_id'].nunique():,}")
+    col3.metric("Ratings (1–5 stars)", f"{len(ratings):,}")
+    col4.metric("Counted as liked (4–5)", f"{liked_share:.0%}")
+
+    catalog = load_catalog()
+    color = chart_color()
+    top = most_liked_titles(catalog)
+
+    star_counts = (
+        ratings["rating"].value_counts().reindex(range(1, 6), fill_value=0)
+    )
+    star_share = star_counts / max(star_counts.sum(), 1)
+
+    left, right = st.columns([2, 1], gap="large")
+
+    # --- Most-liked books (horizontal bars) --------------------------------
+    with left:
+        st.subheader(f"{len(top)} most-liked books")
+        st.caption("Number of 4–5 star ratings, all editions combined.")
+        fig = go.Figure(go.Bar(
+            x=top["likes"],
+            y=[short_title(t) for t in top["title"]],
+            orientation="h",
+            marker=dict(color=color, cornerradius=4),
+            customdata=top[["title", "ratings"]],
+            hovertemplate=(
+                "<b>%{customdata[0]}</b><br>"
+                "Liked: %{x:,}<br>All ratings: %{customdata[1]:,}<extra></extra>"
+            ),
+        ))
+        fig.update_yaxes(autorange="reversed")       # biggest at the top
+        fig.update_xaxes(title_text="4–5 star ratings")
+        fig.update_layout(
+            height=60 + 28 * max(len(top), 1),
+            bargap=0.3,
+            margin=dict(l=8, r=10, t=10, b=10),
+            showlegend=False,
+        )
+        st.plotly_chart(fig)
+
+    # --- Spread of star ratings (columns) ----------------------------------
+    with right:
+        st.subheader("Star ratings")
+        st.caption("How readers rated books, 1 to 5 stars.")
+        fig = go.Figure(go.Bar(
+            x=list(range(1, 6)),
+            y=star_counts.values,
+            marker=dict(color=color, cornerradius=4),
+            customdata=star_share.values,
+            hovertemplate=(
+                "%{x} stars<br>Ratings: %{y:,}<br>Share: %{customdata:.1%}"
+                "<extra></extra>"
+            ),
+        ))
+        # Mark where "liked" starts instead of using a second color.
+        fig.add_vline(x=3.5, line_dash="dash", line_width=1, opacity=0.6)
+        fig.add_annotation(
+            x=3.5, y=1, yref="paper", text="Counted as liked →",
+            showarrow=False, xanchor="left", yanchor="top", xshift=6,
+        )
+        fig.update_xaxes(
+            tickvals=list(range(1, 6)),
+            ticktext=[f"{s} ★" for s in range(1, 6)],
+        )
+        fig.update_yaxes(title_text="Ratings")
+        fig.update_layout(
+            height=60 + 28 * 15,
+            bargap=0.65,
+            margin=dict(l=8, r=10, t=10, b=10),
+            showlegend=False,
+        )
+        st.plotly_chart(fig)
+
+    # --- Same numbers as tables ---------------------------------------------
+    with st.expander("Show the numbers as tables"):
+        table_left, table_right = st.columns([2, 1], gap="large")
+        table_left.dataframe(
+            top.rename(columns={
+                "title": "Title", "likes": "4–5 star ratings", "ratings": "All ratings",
+            }),
+            hide_index=True,
+        )
+        table_right.dataframe(
+            pd.DataFrame({
+                "Stars": range(1, 6),
+                "Ratings": star_counts.values,
+                "Share": [f"{s:.1%}" for s in star_share.values],
+            }),
+            hide_index=True,
+        )
+
+
+def show_compare():
+    st.header("Compare Methods")
+    st.write(
+        "Precision, recall and F-measure at 10 for the popularity baseline, "
+        "collaborative filtering, content-based and hybrid methods."
+    )
+    st.info("Coming soon: results appear here once the evaluation has been run.")
+
+
+# ---------------------------------------------------------------------------
+# Sidebar and page routing
+# ---------------------------------------------------------------------------
+
+def main():
+    books = load_books()
+    ratings = load_ratings()
+
+    st.sidebar.title("What Should I Read Next?")
+    page = st.sidebar.radio("Menu", PAGES)
+
+    st.sidebar.divider()
+    st.sidebar.subheader("Settings")
+    k = st.sidebar.slider("Number of recommendations (K)", 5, 20, 10)
+    alpha = st.sidebar.slider(
+        "Blend (α)",
+        min_value=0.0,
+        max_value=1.0,
+        value=0.5,
+        step=0.25,
+        help="0 = only book content, 1 = only similar readers.",
+        disabled=True,  # Turned on once collaborative filtering is merged.
+    )
+    st.sidebar.caption("The blend slider unlocks when collaborative filtering is ready.")
+
+    st.sidebar.divider()
+    if using_full_data():
+        st.sidebar.caption("Data: Goodreads Comics & Graphic")
+    else:
+        st.sidebar.caption("Data: sample files (15 fictional books)")
+
+    if page == "Get Recommendations":
+        show_recommendations(books, k, alpha)
+    elif page == "Explore a Book":
+        show_explore(books)
+    elif page == "Data Overview":
+        show_overview(books, ratings)
+    else:
+        show_compare()
+
+
+main()
