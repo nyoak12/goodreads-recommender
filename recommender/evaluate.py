@@ -3,7 +3,7 @@ import pandas as pd
 import json
 from recommender.data import PROCESSED_DIR
 from recommender.content import ContentBasedRecommender
-
+from recommender.popularity import PopularityRecommender
 
 # TODO: Compare popularity, collaborative, content, and hybrid on the same users and candidates.
 # TODO: Compute Precision@10, Recall@10, and F1@10 per user against new held-out likes.
@@ -12,38 +12,71 @@ from recommender.content import ContentBasedRecommender
 # TODO: Report how popular the recommended books were using ratings before the evaluation cutoff.
 # TODO: Evaluate cold-start users and books. Consider coverage, diversity, and novelty.
 
+def summarize_results(results, model):
+    summary = {}
+    summary["method"] = model
+    summary["reader count"] =  len(results)
 
-def evaluate_reader(user_id, reader_train, reader_validation, content_model):
+    metrics = {"F1@10", "recall@10", "precision@10"}    
+    for metric in metrics:
+        avg = average_metric(results, metric)
+        summary[metric] = avg
 
-    #get book IDs this reader liked in validation
-    liked_books = reader_validation.loc[reader_validation["liked"], "book_id"]
+    if summary["reader count"] == 0:
+        summary["status"] = "No readers had evaluation targets"
 
-    # check which of liked books user rated in train
-    liked_in_train = liked_books.isin(reader_train["book_id"])
+    return summary
 
-    # books liked not in train (the opposite of liked in train)
-    liked_not_in_train = liked_books.loc[~liked_in_train].drop_duplicates()
-    if liked_not_in_train.empty:
+def average_metric(results, metric_name):
+    if len(results) == 0:
         return None
+    else:
+        total = 0
+        for result in results:
+            total += result[metric_name]
 
-    # ranked content scores
-    scores = content_model.score_user(user_id, reader_train)
+        avg = total / len(results)
+        return avg
 
-    content_model_hits = scores.head(10)["book_id"].isin(liked_not_in_train)
-    hits_count = content_model_hits.sum()
+def evaluate_readers(selected_readers, train_by_reader, validation_by_reader, content_model):
 
-    precision = hits_count / 10
-    recall = hits_count / len(liked_not_in_train)
-    if precision + recall != 0.0:
-        f1 = (2 * precision * recall) / (precision + recall)
-    else: 
-        f1 = 0.0
+    results = []
+    for user_id in selected_readers:
 
-    return {
-        "precision@10": precision,
-        "recall@10": recall, 
-        "F1@10": f1,
-    }
+        reader_train = train_by_reader.get_group(user_id)
+        reader_validation = validation_by_reader.get_group(user_id)
+
+        #get book IDs this reader liked in validation
+        liked_books = reader_validation.loc[reader_validation["liked"], "book_id"]
+
+        # check which of liked books user rated in train
+        liked_in_train = liked_books.isin(reader_train["book_id"])
+
+        # books liked, not rated in train (the opposite of liked in train)
+        liked_not_in_train = liked_books.loc[~liked_in_train].drop_duplicates()
+
+        #skip calculation because undefined when no targets
+        if not liked_not_in_train.empty:
+            # ranked content scores
+            scores = content_model.score_user(user_id, reader_train)
+
+            content_model_hits = scores.head(10)["book_id"].isin(liked_not_in_train)
+            hits_count = content_model_hits.sum()
+
+            precision = hits_count / 10
+            recall = hits_count / len(liked_not_in_train)
+            if precision + recall != 0.0:
+                f1 = (2 * precision * recall) / (precision + recall)
+            else: 
+                f1 = 0.0
+            
+            results.append({
+                "precision@10": precision,
+                "recall@10": recall, 
+                "F1@10": f1,
+            })
+
+    return results
 
 
 def main() -> None:
@@ -58,28 +91,32 @@ def main() -> None:
 
     # users in both train and validation
     in_validation = train["user_id"].isin(validation["user_id"])
-    # print(in_validation.head())
+
     matching_ids = train.loc[in_validation, "user_id"]
-    # print(matching_ids.head())
 
-    user_id = matching_ids.drop_duplicates().iloc[24]
-    # print("selected reader: ", user_id)
+    selected_readers = matching_ids.drop_duplicates().iloc[24:29]
 
-    #every book a user has rated for evaluating results from train
-    reader_train = train.loc[train["user_id"] == user_id]
-    # print(reader_train.head(50))
+    train_by_reader = train.groupby("user_id")
 
-    # all validation ratings for selected reader from user_id thats in both train and validation
-    reader_validation = validation.loc[validation["user_id"] == user_id]
-    # print(reader_validation.head(20))
-    # print(len(reader_validation))
+    validation_by_reader = validation.groupby("user_id")
 
-    #initialize content model 
+    #initialize content model once
+    print("building content model... \n")
     content_model = ContentBasedRecommender()
     content_model.fit(books)
-    # print(content_model.fitted)
-    precision_scores = evaluate_reader(user_id, reader_train, reader_validation, content_model)
-    print(json.dumps(precision_scores, indent=2))
+    print("Model fitted: ", content_model.fitted)
+
+    results = evaluate_readers(selected_readers, train_by_reader, validation_by_reader, content_model)
+    print(json.dumps(summarize_results(results, "content_model"), indent=2))
+    # print(json.dumps(summarize_results({}, "content_model"), indent=2))
+
+    #popularity baseline
+    print("building Popularity baseline... \n")
+    popularity_model = PopularityRecommender()
+    popularity_model.fit(books, train)
+
+    baseline = evaluate_readers(selected_readers, train_by_reader, validation_by_reader, popularity_model)
+    print(json.dumps(summarize_results(baseline, "popularity baseline"), indent=2))
 
 if __name__ == "__main__":
     main()
