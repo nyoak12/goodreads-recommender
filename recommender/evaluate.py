@@ -22,7 +22,9 @@ def evaluate_reader(user_id, reader_train, reader_validation, content_model):
     liked_in_train = liked_books.isin(reader_train["book_id"])
 
     # books liked not in train (the opposite of liked in train)
-    liked_not_in_train = liked_books.loc[~liked_in_train]
+    liked_not_in_train = liked_books.loc[~liked_in_train].drop_duplicates()
+    if liked_not_in_train.empty:
+        return None
 
     # ranked content scores
     scores = content_model.score_user(user_id, reader_train)
