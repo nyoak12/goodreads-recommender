@@ -36,6 +36,9 @@ On Windows PowerShell, use `py -m venv .venv` and `.\.venv\Scripts\Activate.ps1`
 ### How the recommenders connect
 
 - **Collaborative filtering** and **content-based filtering** take the reader's favorite book IDs and the IDs of books eligible for recommendation. Both return scores keyed by `book_id`.
+  - `ItemBasedCollaborativeRecommender` offers `score(favorite_book_ids, candidate_book_ids)` and, to match the content model, `score_user(user_id, ratings, candidate_book_ids)`. Fit it on unfiltered training ratings: it applies the minimum rating counts itself.
+  - The collaborative model returns only books it can score (a positive `collaborative_score`). A book missing from its output has no readers in common with the reader's favorites, or was filtered out for too few ratings. It should not be read as a score of 0. The hybrid decides how to treat such books.
+  - `similar_books(book_id, top_n)` returns a book's closest matches by readers, for the app's "Similar by readers" panel.
 - **The hybrid recommender** combines those two scores for each book.
 - **The popularity baseline** scores books by how many prior 4–5 star ratings they received.
 - **Shared ranking code** skips books the reader already rated and returns up to 10 book IDs in score order. The app looks up their titles for display.
@@ -157,6 +160,6 @@ After dropping the single 0-star entry, these cutoffs give **10 training, 5 vali
 ## open decisions / considerations
 
 - **Data.** Choose which Goodreads date field (`date_added`, `date_updated`, `read_at`, or `started_at`) to use as the rating timestamp. Record the choice and the validation and test cutoffs.
-- **Collaborative filtering.** Minimum user and book rating counts for the training data.
+- **Collaborative filtering.** Minimum user and book rating counts for the training data - done.
 - **Hybrid.** How the scores are normalized, how missing scores are handled, and which validation metric selects the hybrid weight.
 - **Final evaluation.** Whether the recommenders are refit on training and validation before testing.
