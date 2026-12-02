@@ -138,6 +138,52 @@ def content_recommendations(picked_ids, catalog, k):
     return recs.head(k).reset_index(drop=True)
 
 
+@st.cache_resource
+def tfidf_vocabulary():
+    """The list of words TF-IDF uses, in column order."""
+    return load_content_model().vectorizer.get_feature_names_out()
+
+
+def explain_recommendations(rec_ids, picked_ids, num_words=3):
+    """For each recommended book, find the picked book it is most similar to,
+    and the words they share that count the most.
+
+    TF-IDF rows are already scaled to length 1, so multiplying two rows gives
+    their cosine similarity directly.
+
+    Returns {rec_id: (picked_book_id, [shared words])}.
+    """
+    model = load_content_model()
+    index = model.book_to_index
+    picked = [b for b in picked_ids if b in index]
+    recs = [b for b in rec_ids if b in index]
+    if not picked or not recs:
+        return {}
+
+    picked_rows = model.tfidf_matrix[[index[b] for b in picked]]
+    rec_rows = model.tfidf_matrix[[index[b] for b in recs]]
+
+    # One row per recommendation, one column per picked book.
+    similarity = (rec_rows @ picked_rows.T).toarray()
+    vocabulary = tfidf_vocabulary()
+
+    explanations = {}
+    for i, rec_id in enumerate(recs):
+        best = int(similarity[i].argmax())
+        # Words that carry weight in both books: multiply their word weights.
+        overlap = rec_rows[i].multiply(picked_rows[best]).toarray().ravel()
+        # TF-IDF also stores two-word phrases. Keep single words only, so the
+        # list doesn't repeat itself ("science fiction, science, fiction").
+        words = []
+        for j in overlap.argsort()[::-1]:
+            if overlap[j] <= 0 or len(words) == num_words:
+                break
+            if " " not in vocabulary[j]:
+                words.append(vocabulary[j])
+        explanations[rec_id] = (picked[best], words)
+    return explanations
+
+
 # ---------------------------------------------------------------------------
 # Pages (each one is filled in during a later step)
 # ---------------------------------------------------------------------------
@@ -189,10 +235,17 @@ def show_recommendations(books, k, alpha):
             return
 
         details = catalog.set_index("book_id")
+        explanations = explain_recommendations(recs["book_id"].tolist(), picked)
         for rank, row in recs.iterrows():
             book = details.loc[row["book_id"]]
             with st.container(border=True):
                 st.markdown(f"**{rank + 1}. {row['title']}**")
+                if row["book_id"] in explanations:
+                    source_id, words = explanations[row["book_id"]]
+                    reason = f"Because you liked *{titles.get(source_id, source_id)}*"
+                    if words:
+                        reason += f" — shared words: {', '.join(words)}"
+                    st.markdown(reason)
                 shelves = shelf_list(book["genre_shelves"])
                 if shelves:
                     st.caption(" · ".join(shelves))
