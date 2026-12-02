@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import json
 from recommender.data import PROCESSED_DIR
-from recommender.content import ContentBasedRecommender
+from recommender.contentV2 import ContentBasedRecommender
 
 
 # TODO: Compare popularity, collaborative, content, and hybrid on the same users and candidates.
