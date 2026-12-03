@@ -3,6 +3,6 @@ pandas
 scipy
 scikit-learn
 pyarrow
-streamlit
+streamlit>=1.65
 plotly
 pytest

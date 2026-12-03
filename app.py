@@ -9,6 +9,7 @@ exist, and falls back to the small sample files in data/sample/ otherwise.
 """
 
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 import pandas as pd
@@ -23,6 +24,7 @@ from recommender.evaluate_test import evaluate_test
 
 SAMPLE_DIR = Path("data/sample")
 PROCESSED_DIR = Path("data/processed")
+MAX_PICKS = 10
 
 PAGES = [
     "Get Recommendations",
@@ -30,9 +32,6 @@ PAGES = [
     "Data Overview",
     "Compare Methods",
 ]
-
-st.set_page_config(page_title="What Should I Read Next?", layout="wide")
-
 
 # ---------------------------------------------------------------------------
 # Data loading
@@ -254,16 +253,16 @@ def explain_recommendations(rec_ids, picked_ids, num_words=3):
 # Pages (each one is filled in during a later step)
 # ---------------------------------------------------------------------------
 
-def show_recommendations(books, k, alpha):
+def show_recommendations(k, alpha):
     st.header("Get Recommendations")
     st.write("Pick a few graphic novels you liked, and we'll suggest what to read next.")
 
     catalog = load_catalog()
     titles = dict(zip(catalog["book_id"], catalog["title"]))
 
-    # session_state remembers the picks between clicks.
-    if "picked" not in st.session_state:
-        st.session_state.picked = []
+    # Restore picks when returning from Explore or another page.
+    if "liked_books" not in st.session_state:
+        st.session_state.liked_books = st.session_state.get("picked", [])[:MAX_PICKS]
 
     left, right = st.columns([1, 2], gap="large")
 
@@ -279,15 +278,17 @@ def show_recommendations(books, k, alpha):
             st.caption("No titles match that search.")
 
         # Options = what you've already picked + the current search results.
-        options = list(dict.fromkeys(st.session_state.picked + matches))
+        options = list(dict.fromkeys(matches + st.session_state.liked_books))
         picked = st.multiselect(
-            "Pick 1 to 10 books",
+            f"Pick 1 to {MAX_PICKS} books",
             options=options,
-            default=st.session_state.picked,
+            key="liked_books",
             format_func=lambda book_id: titles.get(book_id, book_id),
-            max_selections=10,
+            max_selections=MAX_PICKS,
+            on_change="ignore",
         )
-        st.session_state.picked = picked
+        st.session_state.picked = list(picked)
+        run_recommendations = st.button("Get recommendations")
 
     with right:
         st.subheader(f"Top {k} recommendations")
@@ -295,13 +296,26 @@ def show_recommendations(books, k, alpha):
             st.info("Pick at least one book on the left to get recommendations.")
             return
 
-        recs = book_recommendations(picked, catalog, k, alpha)
+        request = (tuple(picked), k, alpha)
+        if run_recommendations:
+            with st.spinner("Finding recommendations..."):
+                recs = book_recommendations(picked, catalog, k, alpha)
+                explanations = {}
+                if not recs.empty:
+                    explanations = explain_recommendations(recs["book_id"].tolist(), picked)
+            st.session_state["recommendation_result"] = (request, recs, explanations)
+
+        result = st.session_state.get("recommendation_result")
+        if result is None or result[0] != request:
+            st.info("Click Get recommendations when your picks are ready.")
+            return
+
+        _, recs, explanations = result
         if recs.empty:
             st.warning("Couldn't find recommendations for those books. Try picking others.")
             return
 
         details = catalog.set_index("book_id")
-        explanations = explain_recommendations(recs["book_id"].tolist(), picked)
         for rank, row in recs.iterrows():
             book = details.loc[row["book_id"]]
             with st.container(border=True):
@@ -329,7 +343,7 @@ def show_recommendations(books, k, alpha):
                         st.write(description)
 
 
-def show_explore(books):
+def show_explore():
     st.header("Explore a Book")
     st.write("Pick any book to see its details and the books most similar to it.")
 
@@ -371,12 +385,15 @@ def show_explore(books):
         description = str(book.get("description") or "").strip()
         st.write(description if description else "_No description available._")
 
-        already_picked = book_id in st.session_state.get("picked", [])
-        if st.button("Add to my picks", disabled=already_picked):
+        saved_picks = st.session_state.get("picked", [])
+        already_picked = book_id in saved_picks
+        if st.button("Add to my picks", disabled=already_picked or len(saved_picks) >= MAX_PICKS):
             st.session_state.setdefault("picked", []).append(book_id)
             st.rerun()
         if already_picked:
             st.caption("This book is in your picks on the Get Recommendations page.")
+        elif len(saved_picks) >= MAX_PICKS:
+            st.caption(f"You can save up to {MAX_PICKS} books in your picks.")
 
     # --- Similar books, two ways --------------------------------------------
     by_readers, by_content = st.columns(2, gap="large")
@@ -521,6 +538,42 @@ def show_overview(books, ratings):
         )
 
 
+def run_test_with_progress(alpha, reader_limit):
+    progress_bar = st.progress(0, text="Starting held-out evaluation")
+    started_at = perf_counter()
+    scoring_started_at = None
+    last_update = None
+
+    def update_progress(fraction, stage, scoring_fraction):
+        nonlocal scoring_started_at, last_update
+        percent = int(fraction * 100)
+        if (percent, stage) == last_update:
+            return
+        last_update = (percent, stage)
+
+        now = perf_counter()
+        elapsed = int(now - started_at)
+        text = f"{stage} · {elapsed // 60}m {elapsed % 60:02d}s elapsed"
+        if scoring_fraction is not None and scoring_started_at is None:
+            scoring_started_at = now
+
+        if percent < 100:
+            if scoring_fraction:
+                remaining = round((now - scoring_started_at) * (1 - scoring_fraction) / scoring_fraction)
+                text += f" · About {remaining // 60}m {remaining % 60:02d}s left"
+            else:
+                text += " · Estimating time left"
+
+        progress_bar.progress(percent, text=text)
+
+    return evaluate_test(
+        alpha=alpha, reader_limit=reader_limit, speedup=3,
+        on_progress=update_progress,
+        content_model_loader=load_content_model,
+        collaborative_model_loader=load_collaborative_model,
+    )
+
+
 def show_compare(alpha=0.5):
     st.header("Compare Methods")
 
@@ -534,10 +587,7 @@ def show_compare(alpha=0.5):
     )
 
     if st.button("Run held-out evaluation"):
-        with st.spinner("Running the held-out comparison..."):
-            st.session_state["test_summaries"] = evaluate_test(
-                alpha=alpha, reader_limit=reader_limit
-            )
+        st.session_state["test_summaries"] = run_test_with_progress(alpha, reader_limit)
 
     summaries = st.session_state.get("test_summaries")
     if summaries:
@@ -549,11 +599,12 @@ def show_compare(alpha=0.5):
 # ---------------------------------------------------------------------------
 
 def main():
-    books = load_books()
-    ratings = load_ratings()
+    st.set_page_config(page_title="What Should I Read Next?", layout="wide")
 
     st.sidebar.title("What Should I Read Next?")
     page = st.sidebar.radio("Menu", PAGES)
+    if page != "Get Recommendations" and "liked_books" in st.session_state:
+        st.session_state.picked = list(st.session_state.liked_books)
 
     st.sidebar.divider()
     st.sidebar.subheader("Settings")
@@ -567,13 +618,14 @@ def main():
         st.sidebar.caption("Data: sample files (15 fictional books)")
 
     if page == "Get Recommendations":
-        show_recommendations(books, k, alpha)
+        show_recommendations(k, alpha)
     elif page == "Explore a Book":
-        show_explore(books)
+        show_explore()
     elif page == "Data Overview":
-        show_overview(books, ratings)
+        show_overview(load_books(), load_ratings())
     else:
-        show_compare()
+        show_compare(alpha)
 
 
-main()
+if __name__ == "__main__":
+    main()
