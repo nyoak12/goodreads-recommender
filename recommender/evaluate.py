@@ -19,6 +19,8 @@ from recommender.collaborative import ItemBasedCollaborativeRecommender
 from recommender.popularity import PopularityRecommender
 from recommender.hybrid import HybridRecommender
 
+READER_LIMIT = 100
+
 # TODO: Compare popularity, collaborative, content, and hybrid on the same users and candidates.
 # TODO: Select the hybrid weight on validation and report results on the held-out test window.
 # TODO: Report how popular the recommended books were using ratings before the evaluation cutoff.
@@ -106,7 +108,10 @@ def main() -> None:
 
     matching_ids = train.loc[in_validation, "user_id"]
 
-    selected_readers = matching_ids.drop_duplicates().iloc[24:29]
+    selected_readers = matching_ids.drop_duplicates().sample(n=READER_LIMIT)
+    print("selected readers sample: ", selected_readers.nunique())
+
+    # selected_readers = matching_ids.drop_duplicates().iloc[24:29]
 
     train_by_reader = train.groupby("user_id")
 
