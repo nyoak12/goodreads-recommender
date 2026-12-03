@@ -22,10 +22,6 @@ from recommender.hybrid import HybridRecommender
 
 READER_LIMIT = 50
 
-# TODO: Compare popularity, collaborative, content, and hybrid on the same users and candidates.
-# TODO: Report how popular the recommended books were using ratings before the evaluation cutoff.
-# TODO: Evaluate cold-start users and books. Consider coverage, diversity, and novelty.
-
 def summarize_results(results, model):
     summary = {}
     summary["method"] = model
