@@ -16,6 +16,10 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from recommender.content import ContentBasedRecommender
+from recommender.collaborative import ItemBasedCollaborativeRecommender
+from recommender.evaluate import filter_editions
+from recommender.hybrid import HybridRecommender
+from recommender.evaluate_test import evaluate_test
 
 SAMPLE_DIR = Path("data/sample")
 PROCESSED_DIR = Path("data/processed")
@@ -99,6 +103,19 @@ def load_content_model():
     """Fit TF-IDF once and keep the model in memory for every user."""
     return ContentBasedRecommender().fit(load_books())
 
+@st.cache_resource(show_spinner="Building the collaborative model (first run only)...")
+def load_collaborative_model():
+    train_path = PROCESSED_DIR / "train.parquet"
+    validation_path = PROCESSED_DIR / "validation.parquet"
+
+    if not (using_full_data() and train_path.exists() and validation_path.exists()):
+        return None
+
+    history = pd.concat(
+        [pd.read_parquet(train_path), pd.read_parquet(validation_path)],
+        ignore_index=True,
+    )
+    return ItemBasedCollaborativeRecommender().fit(history)
 
 # ---------------------------------------------------------------------------
 # Small display helpers
@@ -134,24 +151,34 @@ def search_books(catalog, query, limit=25):
     return matches["book_id"].head(limit).tolist()
 
 
-def content_recommendations(picked_ids, catalog, k):
-    """Top-k content-based picks for a reader who liked picked_ids.
-
-    The content model looks a reader up by user ID in a ratings table, but
-    app users don't have one. So we make a one-person table that gives each
-    picked book 5 stars under the made-up ID "app_user".
-    """
-    model = load_content_model()
+def book_recommendations(picked_ids, catalog, k, alpha):
     app_ratings = pd.DataFrame({
         "user_id": "app_user",
         "book_id": picked_ids,
         "rating": 5,
     })
-    # Ask for extra results so we can drop other editions of the picked books.
-    recs = model.recommend("app_user", app_ratings, top_n=k + 20)
-    picked_keys = set(catalog.loc[catalog["book_id"].isin(picked_ids), "title_key"])
-    recs = recs[~normalize_title(recs["title"]).isin(picked_keys)]
-    return recs.head(k).reset_index(drop=True)
+
+    content_model = load_content_model()
+    collaborative_model = load_collaborative_model()
+
+    if collaborative_model is None:
+        model = content_model
+    else:
+        model = HybridRecommender(content_model, collaborative_model, alpha=alpha)
+
+    scores = model.score_user("app_user", app_ratings)
+    catalog_by_id = catalog.set_index("book_id")
+    scores = scores.loc[scores["book_id"].isin(catalog_by_id.index)]
+
+    edition_keys = "title:" + catalog_by_id["title_key"]
+    if "work_id" in catalog_by_id.columns:
+        work_ids = catalog_by_id["work_id"].fillna("").astype(str).str.strip()
+        edition_keys = ("work:" + work_ids).where(
+            work_ids.ne(""), "book:" + catalog_by_id.index.to_series()
+        )
+
+    scores = filter_editions(scores, app_ratings["book_id"], edition_keys)
+    return scores.head(k).reset_index(drop=True)
 
 
 def similar_by_content(book_id, catalog, k=10):
@@ -268,7 +295,7 @@ def show_recommendations(books, k, alpha):
             st.info("Pick at least one book on the left to get recommendations.")
             return
 
-        recs = content_recommendations(picked, catalog, k)
+        recs = book_recommendations(picked, catalog, k, alpha)
         if recs.empty:
             st.warning("Couldn't find recommendations for those books. Try picking others.")
             return
@@ -278,27 +305,28 @@ def show_recommendations(books, k, alpha):
         for rank, row in recs.iterrows():
             book = details.loc[row["book_id"]]
             with st.container(border=True):
-                st.markdown(f"**{rank + 1}. {row['title']}**")
+                st.markdown(f"**{rank + 1}. {book['title']}**")
+
                 if row["book_id"] in explanations:
                     source_id, words = explanations[row["book_id"]]
                     reason = f"Because you liked *{titles.get(source_id, source_id)}*"
                     if words:
                         reason += f" — shared words: {', '.join(words)}"
                     st.markdown(reason)
+
                 shelves = shelf_list(book["genre_shelves"])
                 if shelves:
                     st.caption(" · ".join(shelves))
-                st.caption(f"Content match: {row['content_score']:.2f}")
+
+                if "hybrid_score" in recs.columns:
+                    st.caption(f"Hybrid score: {row['hybrid_score']:.2f}")
+                else:
+                    st.caption(f"Content match: {row['content_score']:.2f}")
+
                 description = str(book.get("description") or "").strip()
                 if description:
                     with st.expander("Description"):
                         st.write(description)
-
-        st.caption(
-            "For now these come from the content-based model only (matching "
-            "descriptions and genres). Collaborative filtering and the blend "
-            "slider are added once they're merged."
-        )
 
 
 def show_explore(books):
@@ -355,8 +383,24 @@ def show_explore(books):
 
     with by_readers:
         st.subheader("Similar by readers")
-        st.caption("Books liked by the same readers (collaborative filtering).")
-        st.info("Appears once collaborative filtering is merged.")
+        st.caption("Books liked by the same readers.")
+
+        model = load_collaborative_model()
+        if model is None:
+            st.info("Load the processed Goodreads ratings to see these matches.")
+        else:
+            similar = model.similar_books(book_id, top_n=50)
+            similar = similar.merge(
+                catalog[["book_id", "title", "title_key"]], on="book_id"
+            )
+            similar = similar.loc[similar["title_key"] != book["title_key"]]
+            similar = similar.drop_duplicates("title_key").head(10).reset_index(drop=True)
+
+            if similar.empty:
+                st.write("_No reader-based matches for this book._")
+
+            for rank, row in similar.iterrows():
+                st.markdown(f"{rank + 1}. {row['title']} — {row['similarity']:.2f}")
 
     with by_content:
         st.subheader("Similar by content")
@@ -477,13 +521,27 @@ def show_overview(books, ratings):
         )
 
 
-def show_compare():
+def show_compare(alpha=0.5):
     st.header("Compare Methods")
-    st.write(
-        "Precision, recall and F-measure at 10 for the popularity baseline, "
-        "collaborative filtering, content-based and hybrid methods."
+
+    required_files = ["books.parquet", "train.parquet", "validation.parquet", "test.parquet"]
+    if not all((PROCESSED_DIR / name).exists() for name in required_files):
+        st.info("Load the processed Goodreads data to run the held-out evaluation.")
+        return
+
+    reader_limit = st.number_input(
+        "Readers to sample", min_value=1, value=50, step=50
     )
-    st.info("Coming soon: results appear here once the evaluation has been run.")
+
+    if st.button("Run held-out evaluation"):
+        with st.spinner("Running the held-out comparison..."):
+            st.session_state["test_summaries"] = evaluate_test(
+                alpha=alpha, reader_limit=reader_limit
+            )
+
+    summaries = st.session_state.get("test_summaries")
+    if summaries:
+        st.dataframe(pd.DataFrame(summaries).round(4), hide_index=True)
 
 
 # ---------------------------------------------------------------------------
@@ -500,16 +558,7 @@ def main():
     st.sidebar.divider()
     st.sidebar.subheader("Settings")
     k = st.sidebar.slider("Number of recommendations (K)", 5, 20, 10)
-    alpha = st.sidebar.slider(
-        "Blend (α)",
-        min_value=0.0,
-        max_value=1.0,
-        value=0.5,
-        step=0.25,
-        help="0 = only book content, 1 = only similar readers.",
-        disabled=True,  # Turned on once collaborative filtering is merged.
-    )
-    st.sidebar.caption("The blend slider unlocks when collaborative filtering is ready.")
+    alpha = 0.5
 
     st.sidebar.divider()
     if using_full_data():

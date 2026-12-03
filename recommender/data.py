@@ -43,6 +43,7 @@ def load_books(path):
 
         books.append({
             "book_id": str(record["book_id"]),
+            "work_id": str(record.get("work_id", "") or ""),
             "title": record.get("title", ""),
             "description": record.get("description", ""),
             "genre_shelves": shelves
