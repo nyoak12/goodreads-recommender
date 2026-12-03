@@ -3,7 +3,9 @@ import pandas as pd
 import json
 from recommender.data import PROCESSED_DIR
 from recommender.content import ContentBasedRecommender
+from recommender.collaborative import ItemBasedCollaborativeRecommender
 from recommender.popularity import PopularityRecommender
+from recommender.hybrid import HybridRecommender
 
 # TODO: Compare popularity, collaborative, content, and hybrid on the same users and candidates.
 # TODO: Compute Precision@10, Recall@10, and F1@10 per user against new held-out likes.
@@ -17,7 +19,7 @@ def summarize_results(results, model):
     summary["method"] = model
     summary["reader count"] =  len(results)
 
-    metrics = {"F1@10", "recall@10", "precision@10"}    
+    metrics = ["precision@10", "recall@10", "F1@10"]    
     for metric in metrics:
         avg = average_metric(results, metric)
         summary[metric] = avg
@@ -38,7 +40,7 @@ def average_metric(results, metric_name):
         avg = total / len(results)
         return avg
 
-def evaluate_readers(selected_readers, train_by_reader, validation_by_reader, content_model):
+def evaluate_readers(selected_readers, train_by_reader, validation_by_reader, model):
 
     results = []
     for user_id in selected_readers:
@@ -58,10 +60,10 @@ def evaluate_readers(selected_readers, train_by_reader, validation_by_reader, co
         #skip calculation because undefined when no targets
         if not liked_not_in_train.empty:
             # ranked content scores
-            scores = content_model.score_user(user_id, reader_train)
+            scores = model.score_user(user_id, reader_train)
 
-            content_model_hits = scores.head(10)["book_id"].isin(liked_not_in_train)
-            hits_count = content_model_hits.sum()
+            model_hits = scores.head(10)["book_id"].isin(liked_not_in_train)
+            hits_count = model_hits.sum()
 
             precision = hits_count / 10
             recall = hits_count / len(liked_not_in_train)
@@ -106,9 +108,26 @@ def main() -> None:
     content_model.fit(books)
     print("Model fitted: ", content_model.fitted)
 
-    results = evaluate_readers(selected_readers, train_by_reader, validation_by_reader, content_model)
-    print(json.dumps(summarize_results(results, "content_model"), indent=2))
+    content_results = evaluate_readers(selected_readers, train_by_reader, validation_by_reader, content_model)
+    print(json.dumps(summarize_results(content_results, "content model"), indent=2))
     # print(json.dumps(summarize_results({}, "content_model"), indent=2))
+
+    # collaborative model
+    print("building Collaborative model... \n")
+    collaborative_model = ItemBasedCollaborativeRecommender()
+    collaborative_model.fit(train)
+
+    collaborative_results = evaluate_readers(selected_readers, train_by_reader, validation_by_reader, collaborative_model)
+    print(json.dumps(summarize_results(collaborative_results, "collaborative model"), indent=2))
+
+    #hybrid model
+    user_id = selected_readers.iloc[0]
+    reader_train = train_by_reader.get_group(user_id)
+
+    hybrid_model = HybridRecommender(content_model, collaborative_model)
+    hybrid_results = evaluate_readers(selected_readers, train_by_reader, validation_by_reader, hybrid_model)
+    print(json.dumps(summarize_results(hybrid_results, "hybrid model"), indent=2))
+    
 
     #popularity baseline
     print("building Popularity baseline... \n")
