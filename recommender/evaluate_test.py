@@ -7,20 +7,44 @@ at least one eligible held-out like.
 
 Use the hybrid weight selected on validation for the final comparison.
 Run with python -m recommender.evaluate_test and pass --alpha to override
-the default weight of 0.5.
+the default weight of 0.5. Use --speedup and --reader-limit to configure
+parallel reader scoring.
 """
+
+from functools import partial
 
 from recommender.data import PROCESSED_DIR
 from recommender.content import ContentBasedRecommender
 from recommender.collaborative import ItemBasedCollaborativeRecommender
 from recommender.popularity import PopularityRecommender
 from recommender.hybrid import HybridRecommender
-from recommender.evaluate import evaluate_readers, summarize_results
+from recommender.evaluate import (
+    choose_reader_workers,
+    evaluate_readers,
+    evaluate_readers_in_batches,
+    summarize_results,
+)
 import numpy as np
 import pandas as pd
 import json
 
-def evaluate_test(alpha=0.5, reader_limit=50):
+READER_LIMIT = 50
+
+
+def evaluate_test(
+    alpha=0.5, reader_limit=READER_LIMIT, *, speedup=1, on_progress=None,
+    content_model=None, collaborative_model=None,
+    content_model_loader=None, collaborative_model_loader=None,
+):
+    """Evaluate held-out ratings, optionally reusing models fitted for this window."""
+    setup_steps = 4
+    total_steps = setup_steps + 4
+
+    def report_progress(completed_steps, stage, scoring_fraction=None):
+        if on_progress is not None:
+            on_progress(completed_steps / total_steps, stage, scoring_fraction)
+
+    report_progress(0, "Loading data")
     books = pd.read_parquet(PROCESSED_DIR / "books.parquet")
     train = pd.read_parquet(PROCESSED_DIR / "train.parquet")
     validation = pd.read_parquet(PROCESSED_DIR / "validation.parquet")
@@ -36,7 +60,13 @@ def evaluate_test(alpha=0.5, reader_limit=50):
             n=min(reader_limit, len(selected_readers)), random_state=42
         )
 
-    print(f"Selected test readers: {len(selected_readers):,}")
+    reader_count = len(selected_readers)
+    print(f"Selected test readers: {reader_count:,}")
+    reader_workers = choose_reader_workers(speedup, reader_count)
+    print(f"Reader workers for speedup preset {speedup}: {reader_workers}")
+    score_readers = evaluate_readers
+    if reader_workers > 1:
+        score_readers = partial(evaluate_readers_in_batches, jobs=reader_workers)
 
     history_by_reader = history.groupby("user_id")
     test_by_reader = test.groupby("user_id")
@@ -46,12 +76,27 @@ def evaluate_test(alpha=0.5, reader_limit=50):
         work_ids.ne(""), "book:" + work_ids.index.to_series().astype(str)
     )
 
-    content_model = ContentBasedRecommender()
-    content_model.fit(books)
+    if content_model is None:
+        if content_model_loader is not None:
+            report_progress(1, "Preparing content model")
+            content_model = content_model_loader()
+        if content_model is None:
+            report_progress(1, "Fitting content model")
+            content_model = ContentBasedRecommender().fit(books)
+    else:
+        report_progress(1, "Using fitted content model")
 
-    collaborative_model = ItemBasedCollaborativeRecommender()
-    collaborative_model.fit(history)
+    if collaborative_model is None:
+        if collaborative_model_loader is not None:
+            report_progress(2, "Content model ready · Preparing collaborative model")
+            collaborative_model = collaborative_model_loader()
+        if collaborative_model is None:
+            report_progress(2, "Fitting collaborative model")
+            collaborative_model = ItemBasedCollaborativeRecommender().fit(history)
+    else:
+        report_progress(2, "Using fitted collaborative model")
 
+    report_progress(3, "Content and collaborative models ready · Fitting popularity baseline")
     popularity_model = PopularityRecommender()
     popularity_model.fit(books, history)
 
@@ -65,9 +110,18 @@ def evaluate_test(alpha=0.5, reader_limit=50):
     ]
 
     summaries = []
-    for method, model in models:
-        results = evaluate_readers(
-            selected_readers, history_by_reader, test_by_reader, model, edition_keys
+    for model_index, (method, model) in enumerate(models):
+        stage = f"Evaluating {method}"
+        report_progress(setup_steps + model_index, stage, model_index / len(models))
+
+        def report_readers(completed_readers):
+            if completed_readers < reader_count:
+                completed_models = model_index + completed_readers / reader_count
+                report_progress(setup_steps + completed_models, stage, completed_models / len(models))
+
+        results = score_readers(
+            selected_readers, history_by_reader, test_by_reader, model, edition_keys,
+            on_progress=report_readers if on_progress is not None else None,
         )
         summary = summarize_results(results, method)
 
@@ -86,6 +140,7 @@ def evaluate_test(alpha=0.5, reader_limit=50):
         summaries.append(summary)
         print(json.dumps(summary, indent=2))
 
+    report_progress(total_steps, "Evaluation complete", 1.0)
     return summaries
 
 
@@ -94,6 +149,13 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--alpha", type=float, default=0.5)
+    parser.add_argument("--reader-limit", type=int, default=READER_LIMIT)
+    parser.add_argument(
+        "--speedup", type=int, choices=(1, 2, 3), default=1,
+        help="Reader scoring preset. Use 1 for serial scoring.",
+    )
     args = parser.parse_args()
+    if args.reader_limit < 1:
+        parser.error("--reader-limit must be at least 1")
 
-    evaluate_test(alpha=args.alpha)
+    evaluate_test(alpha=args.alpha, reader_limit=args.reader_limit, speedup=args.speedup)
