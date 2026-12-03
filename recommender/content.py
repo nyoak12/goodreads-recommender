@@ -21,8 +21,10 @@ class ContentBasedRecommender:
         self.vectorizer = TfidfVectorizer(
             stop_words="english",
             ngram_range=(1, 2),
-            min_df=1,
-            max_features=200000
+            min_df=5,
+            max_df=0.8,
+            sublinear_tf=False,
+            max_features=50000
         )
 
         self.books = None
@@ -64,13 +66,13 @@ class ContentBasedRecommender:
         def clean_genres(genres):
             if isinstance(genres, (list, tuple, set, np.ndarray)):
                 return " ".join(
-                    str(genre).replace("-", " ")
+                    f"genre_{str(genre).strip().lower().replace('-', '_').replace(' ', '_')}"
                     for genre in genres
-                    if genre is not None and not pd.isna(genre)
+                    if genre is not None and not pd.isna(genre) and str(genre).strip()
                 )
 
-            if isinstance(genres, str):
-                return genres.replace("-", " ")
+            if isinstance(genres, str) and genres.strip():
+                return f"genre_{genres.strip().lower().replace('-', '_').replace(' ', '_')}"
 
             return ""
 
