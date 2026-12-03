@@ -1,3 +1,15 @@
+"""Evaluate Goodreads book recommendations against held-out ratings.
+
+Use ratings from before the evaluation window as reader history. A hit
+is an exact book_id match between a top-10 recommendation and a book
+the reader rated 4 or 5 stars for the first time in the held-out window.
+
+Report the reader count and mean Precision@10, Recall@10, and F1@10
+for each method. Average over readers with at least one eligible target.
+
+Run from the project root with python -m recommender.evaluate.
+"""
+
 import numpy as np
 import pandas as pd
 import json
@@ -8,8 +20,6 @@ from recommender.popularity import PopularityRecommender
 from recommender.hybrid import HybridRecommender
 
 # TODO: Compare popularity, collaborative, content, and hybrid on the same users and candidates.
-# TODO: Compute Precision@10, Recall@10, and F1@10 per user against new held-out likes.
-#       Average each metric across the users in the evaluation window.
 # TODO: Select the hybrid weight on validation and report results on the held-out test window.
 # TODO: Report how popular the recommended books were using ratings before the evaluation cutoff.
 # TODO: Evaluate cold-start users and books. Consider coverage, diversity, and novelty.

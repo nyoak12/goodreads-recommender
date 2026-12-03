@@ -1,6 +1,12 @@
-# TODO: Choose how to put the collaborative and content scores on a common scale.
-# TODO: Decide how to handle a candidate that only one model can score.
-# TODO: Blend the scores as alpha * collaborative + (1 - alpha) * content.
+"""Hybrid recommendations for the Goodreads Book Recommender.
+
+Combine scores from fitted content and collaborative models for one reader.
+Keep books scored by either model and fill missing scores with zero.
+Normalize each model's scores by its maximum for that reader when it is positive.
+
+Alpha weights the collaborative score, and 1 - alpha weights the content
+score. Return books ranked from highest to lowest combined score.
+"""
 
 class HybridRecommender:
     def __init__(self, content_model, collaborative_model, alpha=0.5):
